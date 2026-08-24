@@ -1,6 +1,11 @@
 #include <pybind11/pybind11.h>
 #include <torch/python.h>
 
+// Host compiler doesn't know CUDA FP8 types; provide stubs for template instantiation
+#ifndef __CUDACC__
+struct __nv_fp8_e4m3 { unsigned char __x; };
+#endif
+
 #include "apis/attention.hpp"
 #include "apis/einsum.hpp"
 #include "apis/hyperconnection.hpp"

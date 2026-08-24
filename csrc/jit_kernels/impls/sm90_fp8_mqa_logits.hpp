@@ -100,14 +100,17 @@ static void sm90_fp8_mqa_logits(const torch::Tensor& q,
     DG_HOST_ASSERT(device_runtime->get_arch_major() == 9);
     DG_HOST_ASSERT(head_dim == 32 or head_dim == 64 or head_dim == 128);
     const auto tensor_map_q = make_tma_2d_desc(q, head_dim, seq_len * num_heads,
-                                               head_dim, block_q * num_heads, head_dim, head_dim);
+                                               head_dim, block_q * num_heads, head_dim, head_dim,
+                                               0, false, true, true);
     const auto tensor_map_kv = make_tma_2d_desc(kv, head_dim, seq_len_kv,
-                                                head_dim, block_kv, head_dim, head_dim);
+                                                head_dim, block_kv, head_dim, head_dim,
+                                                0, false, true, true);
     const auto tensor_map_kv_scales = make_tma_2d_desc(kv_scales,
                                                        get_tma_aligned_size(seq_len_kv, static_cast<int>(kv_scales.element_size())),
                                                        1, block_kv, 1, 0, 0);
     const auto tensor_map_weights = make_tma_2d_desc(weights, num_heads, seq_len,
-                                                     num_heads, block_q, num_heads, 0);
+                                                     num_heads, block_q, num_heads, 0,
+                                                     0, false, true, true);
 
     int smem_size = 0;
     const int smem_q_size_per_stage = block_q * num_heads * head_dim * static_cast<int>(q.element_size());

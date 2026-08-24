@@ -42,8 +42,11 @@ void sm90_fp8_mqa_logits(const uint32_t seq_len, const uint32_t seq_len_kv,
     const auto num_q_blocks = math::ceil_div(seq_len, BLOCK_Q);
 
     // Types
-    using WGMMA = typename mma::sm90::FP8MMASelector<BLOCK_Q * kNumHeads>::type;
+    using WGMMA = typename mma::sm90::INT8MMASelector<BLOCK_Q * kNumHeads>::type;
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
+
+    // 输出量化 scale（int32 输出用）：logits = round(v * kOutScale)
+    static constexpr float kOutScale = 1024.0f;
 
     // Prefetch TMA descriptors
     DG_STATIC_ASSERT(kNumTMAThreads == 128 and kNumMathThreads % 128 == 0, "Invalid threads");
@@ -58,9 +61,9 @@ void sm90_fp8_mqa_logits(const uint32_t seq_len, const uint32_t seq_len_kv,
     // Shared memory configs
     // NOTES: weight may be unaligned
     static constexpr uint32_t kSwizzleAlignment = kHeadDim * 8;
-    static constexpr uint32_t SMEM_Q_SIZE_PER_STAGE = BLOCK_Q * kNumHeads * kHeadDim * sizeof(__nv_fp8_e4m3);
-    static constexpr uint32_t SMEM_WEIGHT_SIZE_PER_STAGE = BLOCK_Q * kNumHeads * sizeof(float);
-    static constexpr uint32_t SMEM_KV_SIZE_PER_STAGE = BLOCK_KV * kHeadDim * sizeof(__nv_fp8_e4m3);
+    static constexpr uint32_t SMEM_Q_SIZE_PER_STAGE = BLOCK_Q * kNumHeads * kHeadDim * sizeof(int8_t);
+    static constexpr uint32_t SMEM_WEIGHT_SIZE_PER_STAGE = BLOCK_Q * kNumHeads * sizeof(int8_t);
+    static constexpr uint32_t SMEM_KV_SIZE_PER_STAGE = BLOCK_KV * kHeadDim * sizeof(int8_t);
     static constexpr uint32_t SMEM_KV_SCALE_SIZE_PER_STAGE = BLOCK_KV * sizeof(float);
 
     // Align to swizzling alignment bytes
@@ -70,15 +73,15 @@ void sm90_fp8_mqa_logits(const uint32_t seq_len, const uint32_t seq_len_kv,
 
     // Data on shared memory
     auto smem_q = utils::PatternVisitor([&](const uint32_t& i) {
-        return reinterpret_cast<__nv_fp8_e4m3*>(smem_buffer +
+        return reinterpret_cast<int8_t*>(smem_buffer +
             SMEM_Q_SIZE_PER_STAGE * i);
     });
     auto smem_kv = utils::PatternVisitor([&](const uint32_t& i) {
-        return reinterpret_cast<__nv_fp8_e4m3*>(smem_buffer + (
+        return reinterpret_cast<int8_t*>(smem_buffer + (
             SMEM_Q_SIZE_PER_STAGE * kNumQStages + SMEM_KV_SIZE_PER_STAGE * i));
     });
     auto smem_weights = utils::PatternVisitor([&](const uint32_t& i) {
-        return reinterpret_cast<float*>(smem_buffer +
+        return reinterpret_cast<int8_t*>(smem_buffer +
             SMEM_Q_SIZE_PER_STAGE * kNumQStages + SMEM_KV_SIZE_PER_STAGE * kNumKVStages + SMEM_WEIGHT_SIZE_PER_STAGE * i);
     });
     auto smem_kv_scales = utils::PatternVisitor([&](const uint32_t& i) {
@@ -213,7 +216,8 @@ void sm90_fp8_mqa_logits(const uint32_t seq_len, const uint32_t seq_len_kv,
         const auto& warp_idx = __shfl_sync(0xffffffff, thread_idx / 32, 0);
         const auto& warpgroup_idx = warp_idx / 4;
         const auto& lane_idx = ptx::get_lane_idx();
-        float accum[WGMMA::kNumAccum], weights[BLOCK_Q][kNumHeads / 4];
+        int32_t accum[WGMMA::kNumAccum];
+        int8_t weights[BLOCK_Q][kNumHeads / 4];
 
         const auto& warp_offset = warp_idx * 16;
         const auto& v_0_offset = lane_idx / 4 + 0;
@@ -250,7 +254,7 @@ void sm90_fp8_mqa_logits(const uint32_t seq_len, const uint32_t seq_len_kv,
                 DG_STATIC_ASSERT(kHeadDim % WGMMA::K == 0, "Invalid head dim");
                 #pragma unroll
                 for (uint32_t i = 0; i < WGMMA::kNumAccum; ++ i)
-                    ptx::warpgroup_fence_operand(accum[i]);
+                    ptx::warpgroup_fence_operand(reinterpret_cast<uint32_t&>(accum[i]));
                 ptx::warpgroup_arrive();
                 #pragma unroll
                 for (uint32_t k = 0; k < kHeadDim / WGMMA::K; ++ k) {
@@ -265,7 +269,7 @@ void sm90_fp8_mqa_logits(const uint32_t seq_len, const uint32_t seq_len_kv,
                 ptx::warpgroup_commit_batch();
                 #pragma unroll
                 for (uint32_t i = 0; i < WGMMA::kNumAccum; ++ i)
-                    ptx::warpgroup_fence_operand(accum[i]);
+                    ptx::warpgroup_fence_operand(reinterpret_cast<uint32_t&>(accum[i]));
                 ptx::warpgroup_wait<0>();
 
                 // Release KV empty
@@ -281,19 +285,19 @@ void sm90_fp8_mqa_logits(const uint32_t seq_len, const uint32_t seq_len_kv,
                 for (uint32_t i = 0; i < BLOCK_Q; ++ i) {
                     auto shifted_accum = accum + i * kNumAccumPerReduce;
                     const auto transform = [&](const uint32_t& j) {
-                        return fmaxf(shifted_accum[j], 0) * weights[i][(j / 4) * 2 + (j & 1)];
+                        return max(shifted_accum[j], 0) * weights[i][(j / 4) * 2 + (j & 1)];
                     };
 
-                    // Intra-thread reduction
-                    float sum[4] = {transform(0), transform(1), transform(2), transform(3)};
+                    // Intra-thread reduction (int32)
+                    int32_t sum[4] = {transform(0), transform(1), transform(2), transform(3)};
                     #pragma unroll
                     for (uint32_t j = 1; j < kNumHeads / 8; ++ j) {
                         #pragma unroll
                         for (uint32_t k = 0; k < 4; k ++)
                             sum[k] += transform(j * 4 + k);
                     }
-                    float v_0 = (sum[0] + sum[1]) * scale_kv_0;
-                    float v_1 = (sum[2] + sum[3]) * scale_kv_1;
+                    float v_0 = (static_cast<float>(sum[0]) + static_cast<float>(sum[1])) * scale_kv_0;
+                    float v_1 = (static_cast<float>(sum[2]) + static_cast<float>(sum[3])) * scale_kv_1;
 
                     // Inter-thread reduction
                     #pragma unroll
@@ -307,12 +311,12 @@ void sm90_fp8_mqa_logits(const uint32_t seq_len, const uint32_t seq_len_kv,
                     const auto q_offset = (block_q_idx * BLOCK_Q + i) * static_cast<uint64_t>(stride_logits);
                     if constexpr (kIsCompressedLogits) {
                         if (seq_k_start[i] <= kv_offset + v_0_offset and kv_offset + v_0_offset < seq_k_end[i])
-                            logits[q_offset + kv_offset + v_0_offset - seq_k_start[i]] = static_cast<logits_dtype_t>(v_0);
+                            logits[q_offset + kv_offset + v_0_offset - seq_k_start[i]] = static_cast<logits_dtype_t>(roundf(v_0 * kOutScale));
                         if (seq_k_start[i] <= kv_offset + v_1_offset and kv_offset + v_1_offset < seq_k_end[i])
-                            logits[q_offset + kv_offset + v_1_offset - seq_k_start[i]] = static_cast<logits_dtype_t>(v_1);
+                            logits[q_offset + kv_offset + v_1_offset - seq_k_start[i]] = static_cast<logits_dtype_t>(roundf(v_1 * kOutScale));
                     } else {
-                        logits[q_offset + kv_offset + v_0_offset] = static_cast<logits_dtype_t>(v_0);
-                        logits[q_offset + kv_offset + v_1_offset] = static_cast<logits_dtype_t>(v_1);
+                        logits[q_offset + kv_offset + v_0_offset] = static_cast<logits_dtype_t>(roundf(v_0 * kOutScale));
+                        logits[q_offset + kv_offset + v_1_offset] = static_cast<logits_dtype_t>(roundf(v_1 * kOutScale));
                     }
                 }
             }

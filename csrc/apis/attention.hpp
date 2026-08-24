@@ -117,20 +117,20 @@ static torch::Tensor fp8_fp4_mqa_logits(const std::tuple<torch::Tensor, std::opt
         DG_HOST_ASSERT(kv_sf.is_contiguous());
         DG_HOST_ASSERT(kv_sf.scalar_type() == torch::kInt32);
     } else {
-        // Check FP8 Q
+        // Check INT8 Q
         std::tie(seq_len, num_heads, head_dim) = get_shape<3>(q_fp);
         DG_HOST_ASSERT((arch_major == 10 and (num_heads == 8 or num_heads == 16 or num_heads == 32 or num_heads == 64)) or
                        (arch_major == 9 and (num_heads == 32 or num_heads == 64)));
         DG_HOST_ASSERT(head_dim == 32 or head_dim == 64 or head_dim == 128);
         DG_HOST_ASSERT(q_fp.is_contiguous());
-        DG_HOST_ASSERT(q_fp.scalar_type() == torch::kFloat8_e4m3fn);
+        DG_HOST_ASSERT(q_fp.scalar_type() == torch::kChar);
 
-        // Check FP8 KV
+        // Check INT8 KV
         int _head_dim;
         std::tie(seq_len_kv, _head_dim) = get_shape<2>(kv_fp);
         DG_HOST_ASSERT(head_dim == _head_dim);
         DG_HOST_ASSERT(kv_fp.is_contiguous());
-        DG_HOST_ASSERT(kv_fp.scalar_type() == torch::kFloat8_e4m3fn);
+        DG_HOST_ASSERT(kv_fp.scalar_type() == torch::kChar);
 
         // Check SF KV
         auto [_seq_len_kv] = get_shape<1>(kv_sf);
@@ -143,8 +143,7 @@ static torch::Tensor fp8_fp4_mqa_logits(const std::tuple<torch::Tensor, std::opt
     auto [_seq_len, _num_heads] = get_shape<2>(weights);
     DG_HOST_ASSERT(seq_len == _seq_len and num_heads == _num_heads);
     DG_HOST_ASSERT(weights.stride(1) == 1);
-    DG_HOST_ASSERT(weights.scalar_type() == torch::kFloat or (arch_major == 10 and weights.scalar_type() == torch::kBFloat16));
-    DG_HOST_ASSERT(weights.scalar_type() != torch::kBFloat16 or logits_dtype == torch::kBFloat16);
+    DG_HOST_ASSERT(weights.scalar_type() == torch::kChar);
 
     // Check cu_seq_len_k_start
     DG_HOST_ASSERT(cu_seq_len_k_start.size(0) == seq_len);
@@ -182,7 +181,7 @@ static torch::Tensor fp8_fp4_mqa_logits(const std::tuple<torch::Tensor, std::opt
         sm100_mqa_logits(is_fp4, q_fp, q_sf, kv_fp, kv_sf, weights, cu_seq_len_k_start, cu_seq_len_k_end, logits, logits_dtype,
                          seq_len, seq_len_kv, max_seqlen_k, stride_logits, num_heads, head_dim, block_q, block_kv);
     } else if (arch_major == 9 and not is_fp4) {
-        DG_HOST_ASSERT(weights.scalar_type() == torch::kFloat);
+        DG_HOST_ASSERT(weights.scalar_type() == torch::kChar);
         sm90_fp8_mqa_logits(q_fp, kv_fp, kv_sf, weights, cu_seq_len_k_start, cu_seq_len_k_end, logits, logits_dtype,
                             seq_len, seq_len_kv, max_seqlen_k, stride_logits, num_heads, head_dim, block_q, block_kv);
     } else {

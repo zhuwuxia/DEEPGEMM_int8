@@ -104,6 +104,12 @@ CUTLASS_DEVICE uint32_t ld_shared(const uint32_t* ptr) {
     return ret;
 }
 
+CUTLASS_DEVICE int8_t ld_shared(const int8_t* ptr) {
+    int32_t ret;
+    asm volatile("ld.shared.u8 %0, [%1];" : "=r"(ret) : "l"(__cvta_generic_to_shared(ptr)));
+    return static_cast<int8_t>(ret);
+}
+
 CUTLASS_DEVICE float2 ld_shared(const float2* ptr) {
     float2 ret;
     asm volatile("ld.shared.v2.f32 {%0, %1}, [%2];" : "=f"(ret.x), "=f"(ret.y) : "l"(__cvta_generic_to_shared(ptr)));

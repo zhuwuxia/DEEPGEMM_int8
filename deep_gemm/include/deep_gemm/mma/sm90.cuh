@@ -74,6 +74,41 @@ struct FP8MMASelector {
     using type = decltype(select_type());
 };
 
+
+template <int N_, typename MMA>
+struct INT8MMA {
+    template <size_t ...Idx>
+    CUTLASS_DEVICE static void call_fma_impl(uint64_t const& desc_a, uint64_t const& desc_b, int32_t* d, bool scale_d, cute::index_sequence<Idx...>) {
+        using namespace cute::SM90::GMMA;
+        MMA::fma(desc_a, desc_b, reinterpret_cast<uint32_t&>(d[Idx])..., (scale_d ? ScaleOut::One : ScaleOut::Zero));
+    }
+
+    CUTLASS_DEVICE static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, int32_t* d, bool scale_d) {
+        call_fma_impl(desc_a, desc_b, d, scale_d, cute::make_index_sequence<N_ / 2>{});
+    }
+
+    static constexpr int M = 64;
+    static constexpr int N = N_;
+    static constexpr int K = 32;
+    static constexpr int kNumAccum = M * N / 128;
+};
+
+template <int N>
+struct INT8MMASelector {
+    static constexpr auto select_mma() {
+        using namespace cute::SM90::GMMA;
+        DG_STATIC_ASSERT(N == 128, "Only N=128 is supported");
+        return MMA_64x128x32_S32S8S8_SS_TN();
+    }
+
+    static constexpr auto select_type() {
+        return INT8MMA<N, decltype(select_mma())>();
+    }
+
+    using type = decltype(select_type());
+};
+
+
 template <int N_, typename MMA>
 struct BF16MMA {
     template <size_t ...Idx>
